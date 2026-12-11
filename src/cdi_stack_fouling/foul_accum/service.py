@@ -125,6 +125,41 @@ class FoulingAccumulator:
         )
         return state, all_verdicts
 
+    def replay_step_for_retraction(
+        self, base_version_id: str, sample_payloads: list[dict], mode: str,
+        micro_batch_size: int | None, min_cycle_ts: int | None, max_cycle_ts: int | None,
+    ):
+        """Recompute one healthy batch against a rebuilt base version without persisting.
+
+        Used by the ledger's lineage rebuild after retraction so that gradients are derived
+        from the post-retraction base weights, yielding bit-identical results to a full-stack
+        run that skipped the bad batch.
+        """
+        base_ver = self._ledger.get_version(base_version_id)
+        samples = self._intake.parse_samples(sample_payloads)
+        state, _ = self.accumulate_cycle(
+            samples, mode=ReductionMode(mode), micro_batch_size=micro_batch_size,
+            min_cycle_ts=min_cycle_ts, max_cycle_ts=max_cycle_ts, base_version_id=base_version_id,
+        )
+        update = self.apply_gradient_update(
+            base_ver, state.gradient.weight_grads, state.gradient.bias_grad
+        )
+        return (
+            update.new_weights,
+            update.new_bias,
+            state.scale_stats.feature_anchors,
+            state.gradient.weighted_loss,
+            update.post_clip_norm,
+            state.gradient.effective_weight_sum,
+            state.gradient.contributing_cell_count,
+        )
+
+    def retract_and_rebuild(self, commit_token: str):
+        """Retract a voided batch and replay every healthy successor batch in place."""
+        return self._ledger.retract_commit(
+            commit_token, replay_step=self.replay_step_for_retraction
+        )
+
     def run_and_commit_cycle(
         self, samples: Sequence[CellPairSample], *, commit_token: str,
         expected_revision: int | None = None, mode: ReductionMode = ReductionMode.MICRO_BATCH,
@@ -157,6 +192,10 @@ class FoulingAccumulator:
             effective_weight_sum=state.gradient.effective_weight_sum,
             active_cell_count=state.gradient.contributing_cell_count, payload_digest=state.payload_digest,
             quarantined_cells=q_records, now_ts=now_ts,
+            clipped_weight_grads=update.clipped_weight_grads, clipped_bias_grad=update.clipped_bias_grad,
+            learning_rate=self._config.learning_rate, weight_decay=self._config.adsorption_weight_decay,
+            training_samples=[s.to_dict() for s in samples], mode=mode.value,
+            micro_batch_size=micro_batch_size, min_cycle_ts=min_cycle_ts, max_cycle_ts=max_cycle_ts,
         )
         return StackStepOutcome(
             state=state, update=update, committed_version=committed_ver,

@@ -35,7 +35,7 @@ The package `src/cdi_stack_fouling` is organized into eight independent domain m
 | Module | Responsibility |
 | --- | --- |
 | `cell_intake` | Cell-pair telemetry normalization, bypassed-slot masking, cycle-window cutoff filtering, and micro-batch slicing |
-| `stack_ledger` | SQLite WAL persistence (`polar_model_versions`, `fouling_checkpoints`, `stack_commit_log`, `quarantined_cells`), optimistic locking, idempotent commits, late-stack retraction, and rollback isolation |
+| `stack_ledger` | SQLite WAL persistence (`polar_model_versions`, `fouling_checkpoints`, `stack_commit_log`, `quarantined_cells`), optimistic locking, idempotent commits, late-stack retraction with streamed lineage rebuild, and rollback isolation |
 | `brine_scale` | Shift-invariant feed-TDS / voltage / current-density scaling, conductivity-probe sentinel isolation, and zero-variance channel protection |
 | `polar_gate` | Concentration-polarization and mineral scaling outlier scoring, down-weighting, cell quarantine, and stack backwash arbitration |
 | `electrode_agg` | Canonical key-sorted exact-precision multi-cell gradient reducer guaranteeing identical results across single-cell, micro-batch, full-stack, shuffled, and cell-sharded runs |
@@ -60,6 +60,9 @@ When started with `serve`, the built-in `ThreadingHTTPServer` exposes:
 - **Exact Masking**: Bypassed, non-positive-weight, or probe-faulted electrode slots contribute exact zero to scaling statistics, weighted loss, and gradient denominators.
 - **Shift-Invariant Centering**: Two-pass anchor-shifted scaling preserves feature means and variances under large baseline offsets on `feed_tds_ppm` and `rinse_cycle_count`.
 - **Ledger Isolation**: Version pinning, optimistic revision checks, idempotent commit tokens, late-stack retraction, and version rollbacks keep persisted checkpoints consistent.
+- **Selective Retraction Parity**: Retracting a voided batch skips only its gradient step and recomputes every healthy successor batch from its persisted raw samples against the rebuilt base versions, yielding bit-identical online parameters to a full-stack run that never saw the bad batch. Already-signed healthy batches stay on the reconciliation.
+- **Voided-Token/Version Guard**: A retracted commit token can never produce another receipt (`RetractedCommitError`, HTTP 409 `retracted_commit_replay_denied`); retracted/superseded versions remain queryable but can never be restored to live (`RetractedVersionError`, HTTP 409 `retracted_version_restore_denied`).
+- **Bounded Retraction Memory**: Lineage rebuild streams successor batches through fixed-size keyset pages, so repeated retractions over a doubling history keep peak traced memory growth within 1.5x rather than scaling with history length.
 
 ## Optional Container Deployment
 

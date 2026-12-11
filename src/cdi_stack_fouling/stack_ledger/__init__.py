@@ -6,6 +6,8 @@ from .contracts import (
     OptimisticLockError,
     PolarModelVersion,
     QuarantinedCellRecord,
+    RetractedCommitError,
+    RetractedVersionError,
     StackCommitRecord,
     VersionNotFoundError,
 )
@@ -17,6 +19,8 @@ __all__ = [
     "OptimisticLockError",
     "PolarModelVersion",
     "QuarantinedCellRecord",
+    "RetractedCommitError",
+    "RetractedVersionError",
     "StackCommitRecord",
     "VersionNotFoundError",
     "StackLedgerStore",

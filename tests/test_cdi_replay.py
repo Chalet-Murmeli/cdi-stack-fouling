@@ -64,6 +64,23 @@ class TestCdiReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verifier.run_memory_bench(items=100, batches=0)
 
+    def test_retraction_memory_bench_keeps_peak_growth_under_half(self) -> None:
+        report = self.verifier.run_retraction_memory_bench(
+            first_phase_commits=20, second_phase_extra_commits=20, retractions_per_phase=6
+        )
+        self.assertEqual(report.total_commits, 40)
+        self.assertTrue(report.bounded_memory_ok)
+        # Doubled history must not grow the retraction peak beyond 1.5x.
+        self.assertLessEqual(report.peak_growth_ratio, 1.5)
+        self.assertGreater(report.first_phase_peak_kib, 0.0)
+        self.assertGreater(report.second_phase_peak_kib, 0.0)
+
+    def test_retraction_memory_bench_rejects_non_positive_args(self) -> None:
+        with self.assertRaises(ValueError):
+            self.verifier.run_retraction_memory_bench(first_phase_commits=0)
+        with self.assertRaises(ValueError):
+            self.verifier.run_retraction_memory_bench(retractions_per_phase=0)
+
 
 if __name__ == "__main__":
     unittest.main()

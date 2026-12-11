@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import threading
 import unittest
 
 from cdi_stack_fouling.cell_intake import CellIntakeService
 from cdi_stack_fouling.electrode_agg import ReductionMode
 from cdi_stack_fouling.foul_accum import FoulAccumConfig, FoulingAccumulator
-from cdi_stack_fouling.stack_ledger import CommitConflictError, StackLedgerStore
+from cdi_stack_fouling.stack_ledger import (
+    CommitConflictError,
+    RetractedCommitError,
+    StackLedgerStore,
+)
 
 
 class TestFoulAccum(unittest.TestCase):
@@ -90,6 +95,75 @@ class TestFoulAccum(unittest.TestCase):
         base = self.ledger.get_active_version()
         with self.assertRaises(ValueError):
             accum.apply_gradient_update(base, (0.1,) * 6, 0.1)
+
+    def test_retraction_rebuild_matches_full_stack_skipping_bad_batch(self) -> None:
+        batch_a = self.intake.generate_synthetic_stack("STACK-A", cell_count=16, base_ts=1733700000)
+        batch_b = self.intake.generate_synthetic_stack("STACK-B", cell_count=16, base_ts=1733710000)
+        batch_c = self.intake.generate_synthetic_stack("STACK-C", cell_count=16, base_ts=1733720000)
+        bad_batch = list(batch_b)
+        bad_batch[3] = dataclasses.replace(bad_batch[3], polar_drop_kpa=145.0)
+
+        self.accum.run_and_commit_cycle(batch_a, commit_token="chain-a")
+        self.accum.run_and_commit_cycle(batch_b, commit_token="chain-b")
+        self.accum.run_and_commit_cycle(bad_batch, commit_token="chain-bad")
+        self.accum.run_and_commit_cycle(batch_c, commit_token="chain-c")
+
+        restored, rec = self.accum.retract_and_rebuild("chain-bad")
+        self.assertEqual(rec.status, "retracted")
+
+        # Reference: a clean stack that never saw the bad batch.
+        ref_ledger = StackLedgerStore(":memory:")
+        try:
+            ref_accum = FoulingAccumulator(ref_ledger, intake=CellIntakeService())
+            ref_accum.run_and_commit_cycle(batch_a, commit_token="ref-a")
+            ref_accum.run_and_commit_cycle(batch_b, commit_token="ref-b")
+            ref_tip = ref_accum.run_and_commit_cycle(batch_c, commit_token="ref-c").committed_version
+        finally:
+            ref_ledger.close()
+
+        self.assertEqual(restored.weights, ref_tip.weights)
+        self.assertEqual(restored.bias, ref_tip.bias)
+        self.assertEqual(restored.scale_anchors, ref_tip.scale_anchors)
+
+        # The rebuilt C checkpoint's metrics were recomputed, not copied stale.
+        rebuilt_c = next(c for c in self.ledger.list_checkpoints(False) if c.commit_token == "chain-c")
+        self.assertEqual(rebuilt_c.version_id, restored.version_id)
+        self.assertTrue(math.isfinite(rebuilt_c.weighted_loss))
+
+        # Replaying the voided token still raises, even with identical raw payload.
+        with self.assertRaises(RetractedCommitError):
+            self.accum.run_and_commit_cycle(bad_batch, commit_token="chain-bad")
+
+    def test_concurrent_healthy_commits_land_but_stale_writers_are_rejected(self) -> None:
+        samples = self.intake.generate_synthetic_stack("STACK-CONC", cell_count=12)
+        genesis_rev = self.ledger.get_active_version().revision
+        outcomes: list[object] = []
+        errors: list[Exception] = []
+        barrier = threading.Barrier(4)
+
+        def worker(idx: int) -> None:
+            barrier.wait()
+            try:
+                outcome = self.accum.run_and_commit_cycle(
+                    samples, commit_token=f"conc-tok-{idx}", expected_revision=genesis_rev
+                )
+                outcomes.append(outcome)
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        # Exactly one writer wins the optimistic lock; the other three are rejected rather
+        # than silently overwriting, and exactly one new version/checkpoint exists.
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(len(errors), 3)
+        self.assertEqual({type(e).__name__ for e in errors}, {"OptimisticLockError"})
+        self.assertEqual(len(self.ledger.list_checkpoints(False)), 1)
+        self.assertEqual(self.ledger.get_active_version().revision, genesis_rev + 1)
 
 
 if __name__ == "__main__":

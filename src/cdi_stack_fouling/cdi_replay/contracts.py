@@ -43,6 +43,10 @@ class RollbackReplayReport:
     rollback_clean_after_recommit: bool
     active_version_after_replay: str
     active_quarantined_after_replay: int
+    healthy_batches_retained_after_retraction: bool
+    retracted_token_replay_denied: bool
+    retracted_version_restore_denied: bool
+    retraction_matches_skip_bad_batch_full_stack: bool
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -68,16 +72,34 @@ class MemoryBenchReport:
 
 
 @dataclass(frozen=True, slots=True)
+class RetractionMemoryBenchReport:
+    """Bounded-memory benchmark for repeated retractions over a doubling history."""
+
+    total_commits: int
+    first_phase_retractions: int
+    second_phase_retractions: int
+    first_phase_peak_kib: float
+    second_phase_peak_kib: float
+    peak_growth_ratio: float
+    bounded_memory_ok: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
 class FaultReplaySummary:
     """Combined 5-mode numerical parity and concurrent ledger rollback replay report."""
 
     parity: FiveModeParityReport
     rollback: RollbackReplayReport
+    retraction_memory: RetractionMemoryBenchReport
     overall_passed: bool
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "parity": self.parity.to_dict(),
             "rollback": self.rollback.to_dict(),
+            "retraction_memory": self.retraction_memory.to_dict(),
             "overall_passed": self.overall_passed,
         }

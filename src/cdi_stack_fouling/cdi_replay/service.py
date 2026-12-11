@@ -17,13 +17,19 @@ from cdi_stack_fouling.flux_audit.service import FluxAuditService
 from cdi_stack_fouling.foul_accum.contracts import FoulAccumConfig
 from cdi_stack_fouling.foul_accum.service import FoulingAccumulator
 from cdi_stack_fouling.polar_gate.service import PolarGateService
-from cdi_stack_fouling.stack_ledger.contracts import CommitConflictError, OptimisticLockError
+from cdi_stack_fouling.stack_ledger.contracts import (
+    CommitConflictError,
+    OptimisticLockError,
+    RetractedCommitError,
+    RetractedVersionError,
+)
 from cdi_stack_fouling.stack_ledger.service import StackLedgerStore
 
 from .contracts import (
     FaultReplaySummary,
     FiveModeParityReport,
     MemoryBenchReport,
+    RetractionMemoryBenchReport,
     RollbackReplayReport,
 )
 
@@ -109,6 +115,7 @@ class CdiReplayVerifier:
             genesis = ledger.get_active_version()
             batch_a = self._intake.generate_synthetic_stack("STACK-RB-A", cell_count=16)
             batch_b = self._intake.generate_synthetic_stack("STACK-RB-B", cell_count=16, base_ts=1733710000)
+            batch_c = self._intake.generate_synthetic_stack("STACK-RB-C", cell_count=16, base_ts=1733720000)
             batch_b_faulted = list(batch_b)
             batch_b_faulted[3] = dataclasses.replace(batch_b_faulted[3], polar_drop_kpa=145.0)
 
@@ -129,12 +136,95 @@ class CdiReplayVerifier:
             except CommitConflictError:
                 conflict_blocked = True
 
-            acc.run_and_commit_cycle(batch_b_faulted, commit_token="replay-commit-b-late", expected_revision=out_a.committed_version.revision)
-            restored, rec = ledger.retract_commit("replay-commit-b-late")
+            # Healthy batch B (signed), then a late faulted batch that must be retracted,
+            # followed by another healthy batch C that already landed before retraction.
+            out_b = acc.run_and_commit_cycle(
+                batch_b, commit_token="replay-commit-b-healthy",
+                expected_revision=out_a.committed_version.revision,
+            )
+            acc.run_and_commit_cycle(
+                batch_b_faulted, commit_token="replay-commit-b-late",
+                expected_revision=out_b.committed_version.revision,
+            )
+            out_c = acc.run_and_commit_cycle(
+                batch_c, commit_token="replay-commit-c-healthy",
+                expected_revision=out_b.committed_version.revision + 1,
+            )
+
+            pre_active_chks = ledger.list_checkpoints(include_retracted=False)
+            restored, rec = acc.retract_and_rebuild("replay-commit-b-late")
+            post_active_chks = ledger.list_checkpoints(include_retracted=False)
+            post_active_q = ledger.list_quarantined_cells(active_only=True)
             retraction_isolated = (
                 rec.status == "retracted"
-                and restored.version_id == out_a.committed_version.version_id
-                and len(ledger.list_quarantined_cells(active_only=True)) == 0
+                and rec.resulting_version_id != restored.version_id
+                and any(
+                    v.version_id == str(rec.resulting_version_id) and v.status == "retracted"
+                    for v in ledger.list_versions()
+                )
+                and len(post_active_q) == 0
+            )
+
+            # Requirement: healthy batches already signed must stay on the books after retraction.
+            healthy_retained = (
+                {chk.commit_token for chk in post_active_chks}
+                == {chk.commit_token for chk in pre_active_chks if chk.commit_token != "replay-commit-b-late"}
+                and len(post_active_chks) == len(pre_active_chks) - 1
+            )
+
+            # Requirement: replaying the retracted token must never yield a valid receipt.
+            retracted_token_denied = False
+            try:
+                ledger.commit_model_update(
+                    commit_token="replay-commit-b-late", expected_revision=restored.revision,
+                    base_version_id=restored.version_id, stack_ids=["STACK-RB-B"],
+                    weights=restored.weights, bias=restored.bias, scale_anchors=restored.scale_anchors,
+                    weighted_loss=2.4, grad_l2_norm=1.9, effective_weight_sum=9.0,
+                    active_cell_count=9, payload_digest="digest-late",
+                    clipped_weight_grads=(0.0,) * len(restored.weights), clipped_bias_grad=0.0,
+                    learning_rate=self._config.learning_rate,
+                    weight_decay=self._config.adsorption_weight_decay,
+                )
+            except RetractedCommitError:
+                retracted_token_denied = True
+
+            # Requirement: versions containing the voided batch remain queryable but cannot go live.
+            voided_vid = rec.resulting_version_id
+            historical_queryable = any(v.version_id == voided_vid for v in ledger.list_versions())
+            retracted_version_denied = historical_queryable
+            if historical_queryable:
+                try:
+                    ledger.rollback_to_version(voided_vid)
+                    retracted_version_denied = False
+                except RetractedVersionError:
+                    retracted_version_denied = True
+
+            # Requirement: rebuilt online state must equal a full-stack run that skipped the bad batch.
+            reference_ledger = StackLedgerStore(":memory:")
+            try:
+                ref_acc, _ = self._build_stack_pipeline(reference_ledger)
+                ref_a = ref_acc.run_and_commit_cycle(batch_a, commit_token="ref-a")
+                ref_b = ref_acc.run_and_commit_cycle(batch_b, commit_token="ref-b")
+                ref_c = ref_acc.run_and_commit_cycle(batch_c, commit_token="ref-c")
+            finally:
+                reference_ledger.close()
+            rebuilt_versions = ledger.list_versions()
+            rebuilt_tip = ledger.get_active_version()
+            # B is the bad batch's base version: it predates the voided step and must remain
+            # on the live lineage with its original weights untouched.
+            rebuilt_b = ledger.get_version(out_b.committed_version.version_id)
+            skip_bad_batch_matches = (
+                rebuilt_tip.weights == ref_c.committed_version.weights
+                and rebuilt_tip.bias == ref_c.committed_version.bias
+                and rebuilt_tip.parent_version_id is not None
+                and rebuilt_b.status == "active"
+                and rebuilt_b.weights == out_b.committed_version.weights
+                and rebuilt_b.bias == out_b.committed_version.bias
+                # Genesis + three healthy steps (A, B, C) remain on the rebuilt lineage.
+                and len([v for v in rebuilt_versions if v.status == "active"]) == 4
+                and len(post_active_chks) == 3
+                and ref_b.committed_version.weights == out_b.committed_version.weights
+                and ref_a.committed_version.weights == out_a.committed_version.weights
             )
 
             ledger.rollback_to_version(genesis.version_id)
@@ -153,6 +243,76 @@ class CdiReplayVerifier:
                 rollback_clean_after_recommit=rollback_clean,
                 active_version_after_replay=clean_out.committed_version.version_id,
                 active_quarantined_after_replay=len(active_q),
+                healthy_batches_retained_after_retraction=healthy_retained,
+                retracted_token_replay_denied=retracted_token_denied,
+                retracted_version_restore_denied=retracted_version_denied,
+                retraction_matches_skip_bad_batch_full_stack=skip_bad_batch_matches,
+            )
+        finally:
+            ledger.close()
+
+    def run_retraction_memory_bench(
+        self, first_phase_commits: int = 24, second_phase_extra_commits: int = 24,
+        retractions_per_phase: int = 8,
+    ) -> RetractionMemoryBenchReport:
+        """Stream repeated retractions over a doubling history with a paged, bounded working set.
+
+        Peak traced memory in the second phase (twice the accumulated history) must stay within
+        1.5x of the first phase, i.e. retraction cost must not scale with accumulated history.
+        """
+        if first_phase_commits <= 0 or second_phase_extra_commits <= 0 or retractions_per_phase <= 0:
+            raise ValueError("commit and retraction counts must be positive")
+        ledger = StackLedgerStore(":memory:")
+        try:
+            acc, _ = self._build_stack_pipeline(ledger)
+            datasets = [
+                self._intake.generate_synthetic_stack(
+                    f"STACK-MEM-{idx:03d}", cell_count=8, base_ts=1733800000 + idx * 100, bypass_every=9
+                )
+                for idx in range(first_phase_commits + second_phase_extra_commits)
+            ]
+            tokens: list[str] = []
+
+            def commit_next(idx: int) -> None:
+                token = f"mem-commit-{idx:03d}"
+                acc.run_and_commit_cycle(datasets[idx], commit_token=token)
+                tokens.append(token)
+
+            tracemalloc.start()
+            try:
+                for idx in range(first_phase_commits):
+                    commit_next(idx)
+                first_peak = 0
+                # Retract early (already-superseded) batches so each rebuild replays a long
+                # healthy successor chain over the accumulated history.
+                for k in range(retractions_per_phase):
+                    acc.retract_and_rebuild(tokens[k * 2])
+                    _, peak = tracemalloc.get_traced_memory()
+                    first_peak = max(first_peak, peak)
+
+                tracemalloc.reset_peak()
+                for idx in range(first_phase_commits, first_phase_commits + second_phase_extra_commits):
+                    commit_next(idx)
+                second_peak = 0
+                start = first_phase_commits
+                for k in range(retractions_per_phase):
+                    acc.retract_and_rebuild(tokens[start + k * 2])
+                    _, peak = tracemalloc.get_traced_memory()
+                    second_peak = max(second_peak, peak)
+            finally:
+                tracemalloc.stop()
+
+            first_kib = max(first_peak / 1024.0, 1.0)
+            second_kib = max(second_peak / 1024.0, 1.0)
+            growth = second_kib / first_kib
+            return RetractionMemoryBenchReport(
+                total_commits=first_phase_commits + second_phase_extra_commits,
+                first_phase_retractions=retractions_per_phase,
+                second_phase_retractions=retractions_per_phase,
+                first_phase_peak_kib=round(first_kib, 2),
+                second_phase_peak_kib=round(second_kib, 2),
+                peak_growth_ratio=round(growth, 4),
+                bounded_memory_ok=growth <= 1.5,
             )
         finally:
             ledger.close()
@@ -210,10 +370,18 @@ class CdiReplayVerifier:
         """Execute combined 5-mode numerical parity and concurrent rollback fault replay."""
         parity = self.verify_five_mode_parity()
         rollback = self.replay_concurrent_rollback()
+        retraction_memory = self.run_retraction_memory_bench()
         passed = (
             parity.all_modes_exact and parity.bypassed_invariant and parity.shift_offset_invariant
             and rollback.optimistic_lock_blocked and rollback.idempotent_replay_verified
             and rollback.payload_conflict_blocked and rollback.retraction_isolated
             and rollback.rollback_clean_after_recommit
+            and rollback.healthy_batches_retained_after_retraction
+            and rollback.retracted_token_replay_denied
+            and rollback.retracted_version_restore_denied
+            and rollback.retraction_matches_skip_bad_batch_full_stack
+            and retraction_memory.bounded_memory_ok
         )
-        return FaultReplaySummary(parity=parity, rollback=rollback, overall_passed=passed)
+        return FaultReplaySummary(
+            parity=parity, rollback=rollback, retraction_memory=retraction_memory, overall_passed=passed
+        )

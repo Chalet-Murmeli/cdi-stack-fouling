@@ -96,6 +96,67 @@ class TestCliAndHttpApi(unittest.TestCase):
         finally:
             app.close()
 
+    def test_http_retraction_keeps_healthy_batches_and_blocks_replay(self) -> None:
+        app = CdiHttpApplication(":memory:")
+        try:
+            good_a = [
+                item.to_dict()
+                for item in self.intake.generate_synthetic_stack("STACK-OK-A", cell_count=12, base_ts=1733700000)
+            ]
+            good_b = [
+                item.to_dict()
+                for item in self.intake.generate_synthetic_stack("STACK-OK-B", cell_count=12, base_ts=1733710000)
+            ]
+            bad = [
+                item.to_dict()
+                for item in self.intake.generate_synthetic_stack("STACK-BAD", cell_count=12, base_ts=1733720000)
+            ]
+            bad[3] = {**bad[3], "polar_drop_kpa": 150.0}
+            good_c = [
+                item.to_dict()
+                for item in self.intake.generate_synthetic_stack("STACK-OK-C", cell_count=12, base_ts=1733730000)
+            ]
+
+            for idx, (token, payload) in enumerate(
+                (("tok-a", good_a), ("tok-b", good_b), ("tok-bad", bad), ("tok-c", good_c)), start=1
+            ):
+                code, res = app.dispatch(
+                    "POST", "/api/cdi/cycles",
+                    {"commit_token": token, "expected_revision": idx, "samples": payload},
+                )
+                self.assertEqual(code, 200, res)
+
+            code, retract_res = app.dispatch(
+                "POST", "/api/cdi/rollback", {"retract_commit_token": "tok-bad"}
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(retract_res["status"], "retracted")
+
+            # Healthy batches stay on the reconciliation; only the bad batch is gone.
+            code, audit_res = app.dispatch("GET", "/api/cdi/audit")
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                audit_res["hold_decision"]["telemetry"]["committed_checkpoint_count"], 3
+            )
+
+            # Retrying the voided token returns 409 with a dedicated error code, no receipt.
+            active_rev = app.ledger.get_active_version().revision
+            code, err = app.dispatch(
+                "POST", "/api/cdi/cycles",
+                {"commit_token": "tok-bad", "expected_revision": active_rev, "samples": bad},
+            )
+            self.assertEqual(code, 409)
+            self.assertEqual(err["code"], "retracted_commit_replay_denied")
+
+            # A version carrying the voided batch cannot be restored.
+            code, err = app.dispatch(
+                "POST", "/api/cdi/rollback", {"target_version_id": "polar-v0004"}
+            )
+            self.assertEqual(code, 409)
+            self.assertEqual(err["code"], "retracted_version_restore_denied")
+        finally:
+            app.close()
+
     def test_http_dispatch_error_handling_for_bad_requests(self) -> None:
         app = CdiHttpApplication(":memory:")
         try:

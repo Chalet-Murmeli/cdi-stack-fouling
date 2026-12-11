@@ -18,6 +18,14 @@ class CommitConflictError(ValueError):
     """Raised when an existing commit token is reused with a different payload digest."""
 
 
+class RetractedCommitError(CommitConflictError):
+    """Raised when a retracted (voided) commit token is replayed for a new receipt."""
+
+
+class RetractedVersionError(CommitConflictError):
+    """Raised when rollback targets a superseded/retracted version that contains a voided batch."""
+
+
 @dataclass(frozen=True, slots=True)
 class PolarModelVersion:
     """Pinned CDI polarization pressure-drop model version."""

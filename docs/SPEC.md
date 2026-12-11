@@ -36,10 +36,18 @@ Gradient updates apply L2 norm clipping (`max_grad_norm`) and adsorption-decay r
 
 ## 3. SQLite WAL Ledger Schema
 
-- `polar_model_versions`: versioned parameter vectors, revision counter, active flag, base version lineage, and feature scale anchors.
-- `fouling_checkpoints`: per-commit loss, gradient norm, effective sample weight, active cell count, and commit payload digest.
-- `stack_commit_log`: idempotent commit tokens, stack IDs, commit status (`committed`, `retracted`, `rolled_back`), and timestamps.
-- `quarantined_cells`: isolated cell pairs flagged by `polar_gate` with reason codes and checkpoint linkage so rollbacks restore clean quarantine state.
+- `polar_model_versions`: versioned parameter vectors, revision counter, active flag, base version lineage, and feature scale anchors. Version `status` is one of `active` (live lineage), `retracted` (the voided batch's own version), `superseded` (a healthy version rebuilt after a retraction), or `rolled_back`.
+- `fouling_checkpoints`: per-commit loss, gradient norm, effective sample weight, active cell count, and commit payload digest. Checkpoint `status` mirrors the commit lifecycle (`committed`, `superseded`, `retracted`, `rolled_back`); only `committed` rows feed reconciliation.
+- `stack_commit_log`: idempotent commit tokens, arrival `seq_no`, stack IDs, commit status (`committed`, `superseded`, `retracted`, `rolled_back`), persisted raw training samples plus the reduction mode/window parameters needed for deterministic recomputation, clipped gradients/hyperparameters, and timestamps.
+- `quarantined_cells`: isolated cell pairs flagged by `polar_gate` with reason codes and checkpoint linkage so rollbacks and lineage rebuilds restore clean quarantine state.
+
+## 3.1 Retraction and Lineage Rebuild Semantics
+
+1. A voided batch's own version is marked `retracted`; its log, checkpoint, and quarantine rows are marked `retracted` and never feed reconciliation again.
+2. Versions preceding the voided batch's base are untouched. Every healthy successor batch is marked `superseded`, then recomputed in original arrival order from its persisted raw samples against the rebuilt base versions (gradients depend on base weights, so stored gradients cannot be replayed directly). New versions/checkpoints are minted onto a linear live lineage.
+3. The rebuilt tip is bit-identical to a full-stack run that skipped the bad batch; healthy batches already signed before the retraction remain on the books and on time.
+4. Retrying a retracted commit token raises `RetractedCommitError` and never returns a valid receipt. Rolling back to a `retracted`/`superseded` version raises `RetractedVersionError`; such versions stay queryable but can never go live.
+5. The rebuild reads successor rows through fixed-size keyset pages so peak working memory is independent of accumulated history; under a doubled history the retraction peak must grow by at most 1.5x.
 
 ## 4. Operational Interfaces
 
@@ -58,5 +66,5 @@ Gradient updates apply L2 norm clipping (`max_grad_norm`) and adsorption-decay r
 - `GET /routes`: Lists available HTTP endpoints.
 - `POST /api/cdi/cycles`: Accepts JSON `samples`, `commit_token`, optional `expected_revision` and `micro_batch_size`; executes accumulation and persists a new pinned version.
 - `GET /api/cdi/versions`: Lists all model versions and active pointer.
-- `POST /api/cdi/rollback`: Rolls back to `target_version_id` or retracts `retract_commit_token`.
+- `POST /api/cdi/rollback`: Rolls back to `target_version_id` or retracts `retract_commit_token`. Retracting rebuilds the lineage with healthy batches replayed. Replaying a retracted token returns `409 retracted_commit_replay_denied`; restoring a retracted/superseded version returns `409 retracted_version_restore_denied`.
 - `GET /api/cdi/audit`: Returns parity reconciliation and polarization drift summary.

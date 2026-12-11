@@ -16,6 +16,8 @@ from cdi_stack_fouling.foul_accum.service import FoulingAccumulator
 from cdi_stack_fouling.stack_ledger.contracts import (
     CommitConflictError,
     OptimisticLockError,
+    RetractedCommitError,
+    RetractedVersionError,
     VersionNotFoundError,
 )
 from cdi_stack_fouling.stack_ledger.service import StackLedgerStore
@@ -114,7 +116,7 @@ class CdiHttpApplication:
                 retract_token = payload.get("retract_commit_token")
                 target_version_id = payload.get("target_version_id")
                 if retract_token:
-                    restored, record = self.ledger.retract_commit(str(retract_token))
+                    restored, record = self.accumulator.retract_and_rebuild(str(retract_token))
                     self._last_outcome = None
                     return HTTPStatus.OK, {
                         "action": "retract_commit",
@@ -136,6 +138,10 @@ class CdiHttpApplication:
             return HTTPStatus.NOT_FOUND, {"error": f"route not found: {verb} {path}"}
         except OptimisticLockError as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc), "code": "optimistic_lock_conflict"}
+        except RetractedCommitError as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc), "code": "retracted_commit_replay_denied"}
+        except RetractedVersionError as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc), "code": "retracted_version_restore_denied"}
         except CommitConflictError as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc), "code": "commit_payload_conflict"}
         except VersionNotFoundError as exc:
